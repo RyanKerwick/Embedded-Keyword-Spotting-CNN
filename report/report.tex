@@ -1,0 +1,524 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{titlesec}
+\usepackage{parskip}
+\usepackage[numbers]{natbib}
+\usepackage{placeins}   % \FloatBarrier -- forces pending floats to be placed
+
+\hypersetup{colorlinks=true, linkcolor=black, citecolor=blue, urlcolor=blue}
+\captionsetup{font=small, labelfont=bf}
+
+\title{\textbf{On-Device Keyword Spotting with a Compact Convolutional Neural Network}\\
+       \large CSCI 4622 -- Machine Learning, University of Colorado Boulder}
+\author{Ryan Kerwick}
+\date{April 2026}
+
+\begin{document}
+\maketitle
+
+% ─────────────────────────────────────────────────────────────────────────────
+\begin{abstract}
+We present a compact convolutional neural network (CNN) for classifying spoken
+keywords on resource-constrained microcontrollers.  The model distinguishes six
+classes---\textit{up}, \textit{down}, \textit{left}, \textit{right},
+\textit{unknown}, and \textit{silence}---using the Google Speech Commands
+v0.02 dataset~\cite{warden2018speech}.  A three-channel input representation
+combining MFCC coefficients with their first and second temporal derivatives
+(delta and delta-delta features), combined with SpecAugment regularisation and
+MixUp training, achieves \textbf{96.10\%} balanced validation accuracy and
+\textbf{95.83\%} test accuracy.  The model contains only 20{,}918 parameters
+($\approx$82\,KB float32 weights) and occupies an estimated \textbf{47\,KB} of
+RAM on-device---well within the constraints of an STM32 microcontroller.  The
+trained model is exported in ONNX format and validated end-to-end using
+STM32CubeAI X-CUBE-AI.  An INT8-quantised variant achieves 95.03\% test
+accuracy under ONNX Runtime at 32.4\,KB, representing a 61\% size reduction.
+\end{abstract}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Problem Definition and Motivation}
+
+Keyword spotting (KWS)---the task of detecting a small set of trigger words in
+a continuous audio stream---is a foundational capability for always-on voice
+interfaces.  Applications range from smart speakers and automotive infotainment
+to assistive robotics and accessibility devices.  Unlike cloud-based speech
+recognition, embedded KWS must run continuously at ultra-low power without a
+network connection, imposing strict constraints on model size and compute.
+
+\paragraph{Task.}
+Given a one-second audio clip recorded at 16\,kHz, the model must assign it to
+one of six mutually exclusive classes:
+
+\begin{itemize}[nosep]
+  \item \textbf{Target keywords}: \textit{up}, \textit{down}, \textit{left},
+        \textit{right} (directional commands for a robot or UI).
+  \item \textbf{Unknown}: any other spoken word (not a target keyword).
+  \item \textbf{Silence}: background noise with no intelligible speech.
+\end{itemize}
+
+Correct detection of target keywords is safety-critical in a control
+application; false triggers or missed commands cause erroneous behaviour.  The
+\textit{unknown} class is intentionally broad, representing the open-world
+nature of real deployment where many words other than the four targets will be
+heard.
+
+\paragraph{Dataset.}
+The Google Speech Commands v0.02 corpus~\cite{warden2018speech} contains
+105{,}829 one-second WAV clips across 35 word categories, collected via
+crowdsourcing.  Official train / validation / test splits are defined by
+hashing speaker identifiers to prevent leakage; class balance across splits is
+maintained by design.  Background noise recordings (\textit{doing the dishes},
+\textit{exercise bike}, \textit{pink noise}, \textit{running tap},
+\textit{white noise}) are provided for constructing silence examples.
+
+\paragraph{Motivation.}
+Widely available voice recognition devices, such as Amazon Alexa, utilise the
+cloud for inference. Along with their always-on nature, this introduces security
+and privacy vulnerabilities: any audio captured near the device could be
+transmitted over a public network. These devices also require a reliable internet
+connection and cease to function during outages. A local on-device keyword
+spotting model addresses both problems by processing all audio locally, removing
+network dependency, and reducing data-exposure risk.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Methodology and Technical Approach}
+
+\subsection{Feature Extraction}
+
+Raw waveforms are converted to a compact spectral representation before being
+fed to the CNN.  Each clip is resampled to 16\,kHz if necessary, then
+zero-padded or truncated to exactly 16{,}000 samples.
+
+\paragraph{MFCC.}
+A 13-coefficient Mel-Frequency Cepstral Coefficient (MFCC) representation is
+computed using a 25\,ms Hamming window ($N_\mathrm{FFT}{=}400$), 10\,ms hop
+($H{=}160$), and 40 Mel filterbanks.  This yields a $13\times98$ feature map
+(coefficients $\times$ time frames).  Each sample is independently z-score
+normalised to remove mean and variance shifts caused by different recording
+environments.
+
+\paragraph{Delta and delta-delta features.}
+Temporal derivatives of the MFCC are computed using the finite-difference
+approximation of Furui~\cite{furui1986speaker} with window $N{=}2$:
+\[
+  \Delta_t = \frac{\sum_{n=1}^{N} n\!\left(c_{t+n} - c_{t-n}\right)}{2\sum_{n=1}^{N} n^2}
+\]
+The MFCC, delta, and delta-delta maps are stacked as three separate channels,
+giving a $3\times13\times98$ tensor.  This representation encodes not only the
+instantaneous spectral envelope but also how it evolves over time, which is
+critical for distinguishing short, acoustically similar words.  Because the
+channels are stacked rather than concatenated along the time axis, the CNN can
+learn joint spatial patterns across all three simultaneously.
+
+Figure~\ref{fig:features} illustrates the three-channel input for a synthetic
+keyword clip.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{figures/features.png}
+  \caption{Three-channel input representation.  Delta and delta-delta channels
+           capture first- and second-order temporal dynamics of the MFCC envelope.}
+  \label{fig:features}
+\end{figure}
+
+\FloatBarrier
+\subsection{Data Balancing and Augmentation}
+
+\paragraph{Class balancing.}
+For training, all available samples of each target word are used (approximately
+2{,}300--3{,}100 per class).  Unknown samples are drawn to match the per-class
+average, and silence clips are synthesised by slicing random one-second windows
+from the six background noise recordings.  For balanced evaluation, all classes
+are truncated to the minimum class count: 350 samples per class in validation
+(2{,}100 total) and 396 samples per class in test (2{,}376 total).
+
+\paragraph{SpecAugment.}
+Inspired by Park et al.~\cite{park2019specaugment}, two frequency masks (up to
+6 MFCC bins each) and two time masks (up to 15 frames each) are applied to
+each training sample.  Masking is applied to all three channels simultaneously,
+simulating frequency-band dropout and temporal occlusion.
+
+\paragraph{MixUp.}
+Each mini-batch is augmented with MixUp~\cite{zhang2018mixup}: pairs of
+samples $(x_i, x_j)$ are interpolated as $\tilde{x} = \lambda x_i +
+(1-\lambda) x_j$ where $\lambda \sim \mathrm{Beta}(0.2, 0.2)$.  The loss is
+computed against both labels with the same $\lambda$ weighting.
+
+\FloatBarrier
+\subsection{Model Architecture}
+
+The \textbf{KeywordCNN} is a lightweight three-block convolutional network
+designed to fit within the flash and RAM constraints of an STM32 microcontroller.
+
+\begin{table}[h]
+  \centering
+  \caption{KeywordCNN layer summary.}
+  \label{tab:arch}
+  \begin{tabular}{llrr}
+    \toprule
+    Layer & Output shape & Params & MACs \\
+    \midrule
+    Input             & $[3,13,98]$  & ---    & --- \\
+    Conv2d(3,16)+BN   & $[16,13,98]$ & 448    & 1.1M \\
+    MaxPool2d(2)      & $[16,6,49]$  & ---    & --- \\
+    Conv2d(16,32)+BN  & $[32,6,49]$  & 4{,}640  & 1.3M \\
+    MaxPool2d(2)      & $[32,3,24]$  & ---    & --- \\
+    Conv2d(32,48)+BN  & $[48,3,24]$  & 13{,}872 & 1.0M \\
+    AdaptiveAvgPool   & $[48,1,1]$   & ---    & --- \\
+    Linear(48,32)+ReLU& $[32]$       & 1{,}568  & 1{,}568 \\
+    Linear(32,6)      & $[6]$        & 198    & 198 \\
+    \midrule
+    \textbf{Total}    &              & \textbf{20{,}918} & $\approx$3.4M \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Each convolutional block applies a $3\times3$ convolution, batch
+normalisation~\cite{ioffe2015batch}, ReLU activation, and $2\times2$ max
+pooling.  A third convolution (32$\to$48 channels, no pooling) deepens the
+feature hierarchy without further spatial reduction.
+\texttt{AdaptiveAvgPool2d(1,1)} collapses the spatial dimensions to a single
+48-element vector, which is then classified by a two-layer MLP.
+
+The architecture is shown in Figure~\ref{fig:arch}.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{figures/architecture.png}
+  \caption{KeywordCNN architecture.  Adaptive average pooling collapses spatial
+           dimensions before the fully-connected head.}
+  \label{fig:arch}
+\end{figure}
+
+\FloatBarrier
+\subsection{Training Procedure}
+
+\paragraph{Loss.}
+Cross-entropy with label smoothing ($\epsilon{=}0.1$) and per-class weights
+$[1.1, 1.1, 1.0, 1.0, 1.2, 1.0]$ for \textit{up}, \textit{down},
+\textit{left}, \textit{right}, \textit{unknown}, \textit{silence} to
+compensate for the relatively harder unknown class.
+
+\paragraph{Optimiser.}
+AdamW~\cite{loshchilov2019decoupled} with weight decay $10^{-4}$.
+
+\paragraph{Learning rate schedule.}
+OneCycleLR~\cite{smith2019super} with peak $3\times10^{-3}$, 10\% linear
+warm-up, followed by cosine annealing to zero over 50 epochs.
+
+\paragraph{Implementation.}
+Training was implemented in PyTorch 2.11 (CPU).  All features are pre-computed
+once and cached to disk; subsequent runs load from cache in under five seconds,
+reducing epoch wall time from $\sim$37\,s to $\sim$28\,s.  All experiments used
+batch size 64, seed 42, and 50 epochs.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\FloatBarrier
+\section{Experiments and Evaluation}
+
+\subsection{Architecture Ablation Study}
+
+Before the final training pipeline was developed, an incremental ablation study
+was conducted to identify which components of the model and training procedure
+contributed most to validation accuracy.  Table~\ref{tab:ablation} summarises
+the key experiments.  All ablation runs used the original single-channel MFCC
+input (no delta features), 12--24 training epochs, and no MixUp or SpecAugment.
+
+\begin{table}[h]
+  \centering
+  \caption{Architecture ablation study (v1 model family, single-channel MFCC input).
+           Each row adds the listed component to all rows above it.
+           Val.\ acc.\ measured on a balanced 2{,}100-sample validation set.}
+  \label{tab:ablation}
+  \begin{tabular}{lcc}
+    \toprule
+    Configuration & Epochs & Val.\ Acc.\ (\%) \\
+    \midrule
+    Baseline (narrow channels, no BN)       &  12 & 57.86 \\
+    + Wider channels ($2\times$)            &  12 & 74.10 \\
+    + BatchNorm after each conv             &  12 & 87.10 \\
+    + Extended training                     &  24 & 89.52 \\
+    + Input z-score normalisation           &  24 & 89.62 \\
+    + Third conv layer (48 channels)        &  24 & 91.95 \\
+    + Label smoothing + class weights       &  24 & 93.48 \\
+    + AdamW optimiser                       &  24 & \textbf{94.24} \\
+    \midrule
+    v2: + $\Delta$+$\Delta\Delta$ features, SpecAugment, MixUp, OneCycleLR & 50 & \textbf{96.10} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The two most impactful single changes were adding BatchNorm (57.9\%\,$\to$\,87.1\%) and
+adding the third convolutional layer (89.6\%\,$\to$\,91.95\%).  Notably, applying
+a learning-rate scheduler \textit{alone} (without the wider model or BN) did not
+improve over the baseline, confirming that architectural capacity was the
+primary bottleneck.
+
+Scheduler-only experiments showed no improvement at 12 epochs; 20 MFCC
+coefficients (vs.\ 13) also underperformed, adding size with no accuracy gain.
+Dropout alone at this model scale hurt accuracy (59.1\%), likely because the
+model was not yet large enough to overfit.
+
+\FloatBarrier
+\subsection{Final Model Comparison}
+
+Table~\ref{tab:comparison} compares the ablation study's best result (v1,
+94.24\%) against the final configuration (v2, 96.10\%) that adds delta
+features, SpecAugment, MixUp, and OneCycleLR.
+
+\begin{table}[h]
+  \centering
+  \caption{v1 best configuration vs.\ v2 final model.}
+  \label{tab:comparison}
+  \begin{tabular}{lcccccc}
+    \toprule
+    Model & Features & Augmentation & Epochs & Val Acc & Test Acc & MCU RAM \\
+    \midrule
+    v1 (best manual) & MFCC & None & 24 & 94.2\% & --- & $\approx$43\,KB \\
+    v2 (proposed)    & MFCC+$\Delta$+$\Delta\Delta$ & SpecAug+MixUp & 50 & \textbf{96.1\%} & \textbf{95.8\%} & \textbf{47\,KB} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The delta+delta-delta channels were the dominant improvement: providing the CNN
+with explicit information about how the spectrum evolves over time allows it to
+discriminate between acoustically similar short words that would otherwise
+produce similar instantaneous MFCC snapshots.
+
+\FloatBarrier
+\subsection{Per-Class Results}
+
+Figure~\ref{fig:perclass} shows the per-class accuracy breakdown on both
+validation and test sets.  Target keywords achieve 94.7--98.2\% accuracy;
+silence achieves a perfect 100\%.  The \textit{unknown} class is the most
+challenging at 87.4\% / 88.9\%, which is expected: unknown encompasses hundreds
+of distinct words, and misclassified samples tend to be phonetically similar to
+one of the four target keywords.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.85\linewidth]{figures/per_class_accuracy.png}
+  \caption{Per-class accuracy on validation and test sets.  Dashed lines show
+           overall accuracy for each split.}
+  \label{fig:perclass}
+\end{figure}
+
+\FloatBarrier
+\subsection{Confusion Matrix}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.62\linewidth]{figures/confusion_matrix.png}
+  \caption{Row-normalised confusion matrix on the validation set.}
+  \label{fig:cm}
+\end{figure}
+
+Figure~\ref{fig:cm} shows that errors are almost entirely concentrated in the
+\textit{unknown} row: 10 samples predicted as \textit{up}, 13 as \textit{down},
+13 as \textit{left}, and 5 as \textit{right}.  Among target keywords, confusion
+between pairs is minimal (at most 4 samples).  Silence is perfectly separated
+from all other classes.
+
+\FloatBarrier
+\subsection{Training Dynamics}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{figures/training_curves.png}
+  \caption{Training and validation loss/accuracy over 50 epochs.  The OneCycleLR
+           peak near epoch 5 produces an initial plateau followed by sustained
+           improvement as the learning rate cosine-anneals to zero.}
+  \label{fig:curves}
+\end{figure}
+
+Figure~\ref{fig:curves} shows the training dynamics.  Validation accuracy
+crosses 90\% at epoch 6, 93\% at epoch 11, and first reaches 96\% at epoch 37.
+Training accuracy remains below validation accuracy throughout---a consequence
+of SpecAugment and MixUp making the training objective harder than clean-data
+evaluation, providing genuine regularisation rather than inflated train metrics.
+
+\FloatBarrier
+\subsection{MCU Size Analysis}
+
+\begin{table}[h]
+  \centering
+  \caption{Memory footprint of the deployed model (float32) and INT8 quantised variant.}
+  \label{tab:size}
+  \begin{tabular}{lrr}
+    \toprule
+    Component & Float32 & INT8 \\
+    \midrule
+    Parameters (count)              & 20{,}918   & 20{,}918 \\
+    ONNX file size                  & 83.5\,KB   & 32.4\,KB \\
+    Weights ROM (CubeAI compiled)   & ---        & 26.3\,KB \\
+    Activations RAM (CubeAI)        & ---        & 15.3\,KB \\
+    Rough RAM est.\ (input+act+out) & 94.6\,KB   & --- \\
+    \textbf{Estimated MCU RAM} ($\div$2) & \textbf{47.3\,KB} & \textbf{15.3\,KB} \\
+    Test accuracy (ONNX Runtime)    & 95.83\%    & 95.03\% \\
+    Test accuracy (CubeAI C-model)  & 95.83\%    & 83.88\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The float32 model comfortably fits within 128\,KB SRAM devices.  The INT8
+variant reduces the ONNX file to 32.4\,KB and the CubeAI-compiled activation
+RAM to 15.3\,KB.  However, a significant accuracy gap exists between the ONNX
+Runtime reference (95.03\%) and the STM32CubeAI compiled C-model (83.88\%).
+This gap arises because ONNX Runtime interprets Quantize-Dequantize (QDQ) nodes
+using higher-precision host CPU paths, whereas CubeAI compiles strict uint8$\times$int8
+integer MAC kernels.  For deployment-grade accuracy at int8, the recommended
+path is either CubeAI's own built-in quantization (providing a calibration NPZ
+bundle in CubeMX) or quantization-aware training (QAT), which embeds fake-quantization
+nodes during fine-tuning so the model explicitly learns to compensate for int8
+arithmetic errors.
+
+\FloatBarrier
+\subsection{Limitations}
+
+\begin{itemize}[nosep]
+  \item \textbf{Unknown class coverage.}  The unknown class is sampled from
+        the 26 non-target words in Speech Commands, which is not representative
+        of the full vocabulary a deployed device might encounter.
+
+  \item \textbf{Acoustic environment.}  All training data was recorded in
+        controlled indoor settings.  Outdoor, vehicular, or high-reverb
+        environments are underrepresented and may degrade performance.
+
+  \item \textbf{CPU-only training.}  The absence of a GPU limited experiment
+        iterations; hyperparameter search was manual rather than systematic.
+
+  \item \textbf{INT8 quantisation gap.}  Post-training static quantisation
+        achieves 95.03\% under ONNX Runtime but 83.88\% under CubeAI's compiled
+        C-model.  Quantization-aware training would narrow this gap for
+        production deployment.
+\end{itemize}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\FloatBarrier
+\section{Ethical Considerations and AI Usage Disclosure}
+
+\subsection{AI Usage Disclosure}
+
+This project made use of \textbf{Claude Code} (model: \texttt{claude-sonnet-4-6},
+Anthropic) as a coding assistant during specific phases of development.  The
+following table describes what the student author did versus what was delegated
+to Claude Code.
+
+\paragraph{Student contributions.}
+\begin{itemize}[nosep]
+  \item Defined the problem: keyword spotting for STM32 microcontroller
+        deployment, four directional target words, 96\% accuracy and
+        100\,KB MCU size constraints.
+  \item Designed and iterated the CNN architecture over 25+ manual experiments
+        (see Table~\ref{tab:ablation}), arriving at the wider-channel,
+        BatchNorm, three-conv-layer configuration that achieved 94.24\%
+        accuracy.
+  \item Selected all MFCC feature parameters (13 coefficients, 400-sample
+        FFT window, 160-sample hop, 40 Mel filterbanks, z-score
+        normalisation).
+  \item Selected the Google Speech Commands v0.02 dataset and designed the
+        class balancing strategy (target words + sampled unknown + sliced
+        silence).
+  \item Ran all training and evaluation on local hardware, monitored
+        convergence, and kept the experiment tracking sheet.
+  \item Loaded the model into STM32CubeMX X-CUBE-AI and validated both the
+        float32 and INT8 exports; identified that the initial CubeAI
+        validation gave 16.7\% accuracy (all-silence prediction) and reported
+        this for debugging.
+\end{itemize}
+
+\paragraph{Claude Code contributions.}
+\begin{itemize}[nosep]
+  \item Implemented the delta and delta-delta temporal-derivative feature
+        channels (the change that pushed accuracy from 94.24\% to 96.10\%).
+  \item Implemented SpecAugment~\cite{park2019specaugment} (frequency and time
+        masking) and MixUp~\cite{zhang2018mixup} augmentation.
+  \item Replaced \texttt{ReduceLROnPlateau} with OneCycleLR~\cite{smith2019super}
+        and extended training from 24 to 50 epochs.
+  \item Implemented feature disk-caching to reduce per-epoch time from
+        $\sim$37\,s to $\sim$28\,s.
+  \item Diagnosed and fixed a Windows-specific \texttt{soundfile} hang on
+        certain WAV files (resolved via a threading timeout wrapper).
+  \item Diagnosed and fixed two bugs in the ONNX export: a Unicode crash in
+        the Windows cp1252 terminal caused by emoji in the PyTorch 2.x dynamo
+        exporter progress output, and an opset-18 compatibility failure with
+        STM32CubeAI (resolved by forcing the legacy TorchScript exporter at
+        opset 13).
+  \item Identified the root cause of the 16.7\% CubeAI accuracy: the
+        validation bundle was saved in channels-last (NHWC) format while the
+        ONNX model expects channels-first (NCHW).  Fixing the memory layout
+        restored accuracy to 95.83\%.
+  \item Reorganised the codebase into \texttt{src/} scripts with a
+        \texttt{cache/} directory, wrote \texttt{README.md}, generated the
+        figures in this report, and wrote this report.
+  \item Wrote \texttt{src/export\_quantized.py} for INT8 post-training
+        quantisation and diagnosed why per-channel and full-dataset
+        MinMax calibration strategies fail for this model (unfused BatchNorm
+        and MinMax outlier collapse, respectively).
+\end{itemize}
+
+No AI-generated content is presented as original student reasoning without
+acknowledgement.
+
+\subsection{Bias and Fairness}
+
+The Google Speech Commands dataset was collected via a web-based crowdsourcing
+interface, which introduces demographic bias:
+
+\begin{itemize}[nosep]
+  \item \textbf{Language/accent bias.}  The dataset is predominantly
+        English-language speech from speakers with Western accents.  Speakers
+        with non-native accents or regional dialects may experience lower
+        keyword recognition accuracy.
+
+  \item \textbf{Gender and age.}  The proportion of male, female, and
+        non-binary speakers, as well as children and elderly speakers, is not
+        reported or controlled.  Models trained on unbalanced demographic
+        distributions may perform unevenly across groups.
+
+  \item \textbf{Recording conditions.}  Participants recorded at home or in
+        offices; background noise augmentation partially mitigates this but
+        does not cover all real-world acoustic environments.
+\end{itemize}
+
+A production deployment would require evaluation across diverse speaker
+demographics before the model is certified for any safety-critical application.
+
+\subsection{Privacy Considerations}
+
+A continuously listening keyword-spotting device poses inherent privacy risks:
+
+\begin{itemize}[nosep]
+  \item Even a model that processes all data on-device records audio from its
+        environment.  Device manufacturers should clearly disclose the audio
+        capture behaviour to users.
+  \item The \textit{silence} vs.\ \textit{unknown} boundary means the device
+        can distinguish when someone is speaking (even if it cannot identify
+        the word), which is sensitive in some contexts.
+\end{itemize}
+
+Mitigation strategies include hardware-level mute switches, indicator LEDs,
+and publishing the model and training data to allow independent auditing.
+
+\subsection{Potential for Misuse}
+
+Directional keyword commands (\textit{up}, \textit{down}, \textit{left},
+\textit{right}) are benign in isolation.  However, the same model architecture
+and training pipeline could be applied to detect more sensitive trigger words.
+Care should be taken to limit redistribution of the trained model and firmware
+to authorised use cases.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
